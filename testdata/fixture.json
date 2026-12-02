@@ -1,0 +1,7 @@
+{
+  "format": "snapshelf-fixture",
+  "note": "deterministic, incompressible, no repeated 32-byte block",
+  "segment_size": 1048576,
+  "sha256": "0d020720d206855f530769d442eae88e4dc0d6e73295a33896a3e4b78a1a0eb8",
+  "size": 67108864
+}
