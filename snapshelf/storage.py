@@ -37,6 +37,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import time
 import uuid
 from contextlib import contextmanager
@@ -46,6 +47,9 @@ from . import chunking
 
 FORMAT = 1
 MAX_STEP_BYTES = 4 * 1024 * 1024
+# Bounded read size for the single-pass streaming save; independent of the
+# source length, resident buffers stay at one chunk plus one read block.
+SAVE_READ_SIZE = 1024 * 1024
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 TMP_ORPHAN_AGE = 60.0
 
@@ -421,82 +425,114 @@ class Library:
         return f"v{n}"
 
     # -- save -------------------------------------------------------------
-    def save(self, source, name=None):
-        """Snapshot one regular file as a new version."""
-        if not os.path.isfile(source):
-            raise LibraryError(f"源文件不存在或不是普通文件: {source}")
-        with open(source, "rb") as f:
-            data = f.read()
+    def _pin_hashes_locked(self, opid, hashes):
+        """Add ``hashes`` to this save's pending registration.
 
-        file_sha = hashlib.sha256(data).hexdigest()
-        tree = hashlib.sha256()
-        chunks = []
-        for start, end in chunking.iter_chunks(data):
-            digest = hashlib.sha256(data[start:end]).digest()
-            tree.update(digest)
-            chunks.append({
-                "offset": start,
-                "length": end - start,
-                "sha256": digest.hex(),
-            })
-        tree_sha = tree.hexdigest()
-
-        opid = uuid.uuid4().hex
-        unique = {}
-        for ch in chunks:
-            unique.setdefault(ch["sha256"], (ch["offset"], ch["length"]))
-
-        pending_path = os.path.join(self.pending_dir, opid + ".json")
-        with self.lock():
-            if name is None:
-                name = self._next_name()
-            if not NAME_RE.match(name):
-                raise LibraryError(f"版本名非法: {name!r}")
-            if os.path.exists(self.snapshot_path(name)):
-                raise LibraryError(f"版本已存在: {name}")
-            _atomic_write_json(pending_path, {
-                "opid": opid,
-                "pid": os.getpid(),
-                "created": time.time(),
-                "hashes": sorted(unique),
-            })
-            missing = [s for s in unique if not self._have_chunk(s)]
-
-        # Write new payloads outside the lock; pending entry keeps existing
-        # chunks we depend on alive.
+        The pending entry is the GC pin: a hash appears there before any
+        payload bytes are written, so concurrent GC can never remove a chunk
+        this save is about to reference.  The entry is rewritten atomically
+        inside the caller-held lock.
+        """
+        path = os.path.join(self.pending_dir, opid + ".json")
         try:
-            parts = {}
-            for sha in missing:
-                off, length = unique[sha]
-                tmp = os.path.join(self.tmp_dir, f"{opid}.{sha}.part")
-                self._write_part(tmp, data[off:off + length])
-                parts[sha] = tmp
+            entry = _read_json(path)
+        except (OSError, ValueError):
+            entry = {"opid": opid, "pid": os.getpid(),
+                     "created": time.time(), "hashes": []}
+        merged = sorted(set(entry.get("hashes", [])) | set(hashes))
+        _atomic_write_json(path, {
+            "opid": opid,
+            "pid": os.getpid(),
+            "created": entry.get("created", time.time()),
+            "hashes": merged,
+        })
 
+    def save(self, source, name=None):
+        """Snapshot a file (or a stream such as a FIFO) in a single pass.
+
+        The source is read once through bounded buffers (never whole-file), so
+        saving a long recording uses a few MiB of RAM no matter its length.
+        Lock is taken only briefly per chunk to pin hashes and publish a
+        finished payload; a source read that stalls therefore holds no lock
+        and cannot block other processes' saves or GC.  Pinned chunks are
+        never reclaimed even while their payload is still being written.
+        """
+        if not os.path.exists(source):
+            raise LibraryError(f"源文件不存在: {source}")
+        try:
+            st = os.stat(source)
+        except OSError as e:
+            raise LibraryError(f"源文件无法访问: {source} ({e})") from e
+        if stat.S_ISDIR(st.st_mode):
+            raise LibraryError(f"源文件不能是目录: {source}")
+        source = os.path.abspath(source)
+        opid = uuid.uuid4().hex
+        pending_path = os.path.join(self.pending_dir, opid + ".json")
+        parts = {}
+        chunks = []
+        whole = hashlib.sha256()
+        tree = hashlib.sha256()
+        size = 0
+        try:
+            # Reserve the name and create the GC-pinning registration first.
             with self.lock():
-                for sha, tmp in parts.items():
-                    dest = self.chunk_path(sha)
-                    os.makedirs(os.path.dirname(dest), exist_ok=True)
-                    if self._have_chunk(sha):
-                        _unlink(tmp, fsync=False)
-                    else:
-                        os.replace(tmp, dest)
-                    _fsync_dir(os.path.dirname(dest))
+                if name is None:
+                    name = self._next_name()
+                if not NAME_RE.match(name):
+                    raise LibraryError(f"版本名非法: {name!r}")
+                if os.path.exists(self.snapshot_path(name)):
+                    raise LibraryError(f"版本已存在: {name}")
+                self._pin_hashes_locked(opid, ())
+
+            with open(source, "rb") as src:
+                for offset, length, payload in chunking.stream_chunks(
+                        src.read, read_size=SAVE_READ_SIZE):
+                    digest = hashlib.sha256(payload).hexdigest()
+                    whole.update(payload)
+                    tree.update(bytes.fromhex(digest))
+                    chunks.append({"offset": offset, "length": length,
+                                   "sha256": digest})
+                    size += length
+                    # Pin before writing: the payload below is already
+                    # protected from GC the moment this lock is released.
+                    with self.lock():
+                        self._pin_hashes_locked(opid, (digest,))
+                        need_write = not self._have_chunk(digest)
+                    if need_write:
+                        tmp = os.path.join(self.tmp_dir, f"{opid}.{digest}.part")
+                        self._write_part(tmp, payload)
+                        parts[digest] = tmp
+                        with self.lock():
+                            dest = self.chunk_path(digest)
+                            if self._have_chunk(digest):
+                                # Another process published the same chunk first.
+                                _unlink(tmp, fsync=False)
+                                parts.pop(digest, None)
+                            else:
+                                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                                os.replace(tmp, dest)
+                                _fsync_dir(os.path.dirname(dest))
+                                parts.pop(digest, None)
+
+            # Commit the manifest only once every referenced chunk is
+            # durably in place; then release the pin.
+            with self.lock():
                 manifest = {
                     "format": FORMAT,
                     "name": name,
                     "created": _now(),
-                    "size": len(data),
-                    "file_sha256": file_sha,
-                    "tree_sha256": tree_sha,
+                    "size": size,
+                    "file_sha256": whole.hexdigest(),
+                    "tree_sha256": tree.hexdigest(),
                     "chunks": chunks,
-                    "source": os.path.abspath(source),
+                    "source": source,
                 }
                 _atomic_write_json(self.snapshot_path(name), manifest)
                 _unlink(pending_path)
         except BaseException:
             # Never leave a stale pending entry for the *live* process;
             # orphaned part files are pruned by a later gc.
-            for tmp in parts.values():
+            for tmp in list(parts.values()):
                 _unlink(tmp, fsync=False)
             _unlink(pending_path, fsync=False)
             raise

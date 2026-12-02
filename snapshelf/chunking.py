@@ -59,6 +59,60 @@ def chunkify(data, **kw):
     return out
 
 
+def stream_chunks(read, *, pattern=BOUNDARY, min_chunk=MIN_CHUNK,
+                  max_chunk=MAX_CHUNK, read_size=MAX_CHUNK):
+    """Content-defined chunking over a streaming reader, one pass, bounded RAM.
+
+    ``read(n)`` must return between 0 and ``n`` bytes, b"" at EOF (the usual
+    file-object contract).  For every chunk the generator yields
+    ``(offset, length, payload: bytes)``; offsets start at zero, are
+    contiguous and cover the whole stream exactly.
+
+    The cut points are computed with the same rule and the same regex engine
+    as :func:`iter_chunks`, so a streamed file gets byte-identical chunks to
+    an in-memory save -- chunks written by either implementation dedupe
+    against each other.  At most one chunk (``<= max_chunk``) plus one read
+    block is held in memory at a time, independently of the stream length.
+    """
+    if read_size <= 0:
+        raise ValueError("read_size must be positive")
+    buf = bytearray()
+    base = 0          # stream offset of buf[0]
+    cut = 0           # stream offset of the current chunk start
+    search = pattern.search
+    while True:
+        hard = cut + max_chunk
+        # Fill up to the hard cut point unless the stream ends first.
+        while base + len(buf) < hard:
+            block = read(min(read_size, hard - (base + len(buf))))
+            if not block:
+                break
+            buf.extend(block)
+        end = base + len(buf)
+        # One scan per chunk over the freshly buffered region; each byte is
+        # scanned inside exactly one chunk, so total work stays linear.
+        m = None
+        if end >= cut + min_chunk:
+            m = search(buf, cut + min_chunk - base, end - base)
+        if m is not None and base + m.end() <= hard:
+            boundary = base + m.end()
+            yield cut, boundary - cut, bytes(buf[cut - base:boundary - base])
+            cut = boundary
+            del buf[:boundary - base]
+            base = cut
+            continue
+        if end < hard:
+            # EOF and no qualifying boundary: emit the tail, then stop.
+            if end > cut:
+                yield cut, end - cut, bytes(buf[cut - base:])
+            return
+        # No boundary within the cap: force the max-length chunk, keep tail.
+        yield cut, max_chunk, bytes(buf[cut - base:cut - base + max_chunk])
+        cut = hard
+        del buf[:cut - base]
+        base = cut
+
+
 def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
